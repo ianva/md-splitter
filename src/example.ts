@@ -2,108 +2,27 @@
  * ShadowDoc Engine 使用示例
  */
 
-import { mkdir, writeFile } from 'fs/promises';
+import { mkdir, writeFile, readFile } from 'fs/promises';
 import { join } from 'path';
 import { ShadowDocEngine } from './engine/shadow-doc-engine';
 import { createShadowDocTools } from './tools/shadow-doc-tools';
-import { processDocument, streamProcessDocument } from './agent/document-agent';
+import { processDocument, streamProcessDocument, streamProcessFile } from './agent/document-agent';
 import { SplitInstruction, ProcessedBookArtifact } from './types';
 
-// 示例 Markdown 文档
-const sampleMarkdown = `# 人工智能导论
+// 默认示例文件路径
+const DEFAULT_INPUT_FILE = 'examples/full.md';
 
-作者：张三、李四
-
-## 目录
-
-第一章 人工智能概述 .......... 1
-第二章 机器学习基础 .......... 15
-第三章 深度学习 .......... 45
-
----
-
-Page 1
-
-## 第一章 人工智能概述
-
-### 1.1 什么是人工智能
-
-人工智能（Artificial Intelligence，简称AI）是计算机科学的一个分支，
-它企图了解智能的实质，并生产出一种新的能以人类智能相似的方式做出反应的智能机器。
-
-该领域的研究包括机器人、语言识别、图像识别、自然语言处理和专家系统等。
-
-### 1.2 人工智能的历史
-
-人工智能的概念最早由约翰·麦卡锡在1956年的达特茅斯会议上提出。
-
-- 1950年：图灵测试提出
-- 1956年：达特茅斯会议
-- 1997年：深蓝击败卡斯帕罗夫
-- 2016年：AlphaGo 击败李世石
-
----
-
-Page 15
-
-## 第二章 机器学习基础
-
-### 2.1 机器学习概述
-
-机器学习是人工智能的一个重要分支，它使计算机能够从数据中学习，
-而无需进行明确的编程。
-
-\`\`\`python
-# 简单的线性回归示例
-import numpy as np
-from sklearn.linear_model import LinearRegression
-
-X = np.array([[1], [2], [3], [4]])
-y = np.array([2, 4, 6, 8])
-
-model = LinearRegression()
-model.fit(X, y)
-\`\`\`
-
-### 2.2 监督学习与非监督学习
-
-| 类型 | 特点 | 应用场景 |
-|------|------|----------|
-| 监督学习 | 有标签数据 | 分类、回归 |
-| 非监督学习 | 无标签数据 | 聚类、降维 |
-
----
-
-Page 45
-
-## 第三章 深度学习
-
-### 3.1 神经网络基础
-
-深度学习是机器学习的一个子集，它使用多层神经网络来学习数据的表示。
-
-![神经网络结构](./images/neural-network.png)
-
-### 3.2 常见的深度学习架构
-
-1. 卷积神经网络 (CNN)
-2. 循环神经网络 (RNN)
-3. Transformer
-4. 生成对抗网络 (GAN)
-
-## 参考文献
-
-1. Goodfellow, I., Bengio, Y., & Courville, A. (2016). Deep Learning. MIT Press.
-2. Russell, S., & Norvig, P. (2020). Artificial Intelligence: A Modern Approach.
-`;
+// 从命令行参数或默认路径获取输入文件
+const inputFile = process.argv[2] || DEFAULT_INPUT_FILE;
 
 /**
  * 示例 1: 基础引擎使用
  */
 async function basicEngineExample() {
   console.log('=== 示例 1: 基础引擎使用 ===\n');
+  console.log(`输入文件: ${inputFile}\n`);
   
-  const engine = new ShadowDocEngine('sample-doc', sampleMarkdown);
+  const engine = await ShadowDocEngine.fromFile(inputFile);
   
   // 获取文档骨架
   const skeleton = await engine.getDocumentSkeleton();
@@ -141,7 +60,7 @@ async function basicEngineExample() {
 async function toolsExample() {
   console.log('\n\n=== 示例 2: 工具集使用 ===\n');
   
-  const engine = new ShadowDocEngine('sample-doc', sampleMarkdown);
+  const engine = await ShadowDocEngine.fromFile(inputFile);
   const tools = createShadowDocTools(engine);
   
   console.log('可用工具:');
@@ -222,20 +141,23 @@ async function agentExample() {
   
   console.log('开始处理文档...\n');
   
-  // 创建引擎实例用于后续提取内容
-  const engine = new ShadowDocEngine('sample-doc', sampleMarkdown);
   const collectedInstructions: SplitInstruction[] = [];
   let collectedMetadata: Partial<ProcessedBookArtifact['metadata']> = {};
+  let engine: ShadowDocEngine | null = null;
   
   try {
-    // 使用流式处理
-    const stream = streamProcessDocument(sampleMarkdown, {
+    // 使用流式处理文件
+    const stream = streamProcessFile(inputFile, {
       modelName: process.env.OPENAI_MODEL,
       userPrompt: '请分析这个文档的结构，识别书名、作者，并为每个章节创建拆分指令。',
     });
     
     for await (const event of stream) {
       switch (event.type) {
+        case 'engine':
+          // 获取引擎实例
+          engine = event.content as ShadowDocEngine;
+          break;
         case 'tool_call': {
           const call = event.content as { name: string; args: Record<string, unknown> };
           console.log(`🔧 调用工具: ${call.name}`);
@@ -289,7 +211,7 @@ async function agentExample() {
     }
     
     // 输出拆分文件
-    if (collectedInstructions.length > 0) {
+    if (collectedInstructions.length > 0 && engine) {
       console.log('\n📁 输出拆分文件到 output 目录...\n');
       await outputSplitFiles(
         engine,
@@ -317,7 +239,8 @@ async function fullProcessExample() {
   }
   
   try {
-    const result = await processDocument(sampleMarkdown, {
+    const markdownContent = await readFile(inputFile, 'utf-8');
+    const result = await processDocument(markdownContent, {
       modelName: process.env.OPENAI_MODEL,
     });
     

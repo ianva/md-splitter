@@ -16,5 +16,8 @@ export { createShadowDocTools, TOOL_NAMES } from './tools/shadow-doc-tools';
 export { 
   createDocumentAgent, 
   processDocument, 
-  streamProcessDocument 
+  streamProcessDocument,
+  processFile,
+  streamProcessFile,
+  type ProcessOptions,
 } from './agent/document-agent';

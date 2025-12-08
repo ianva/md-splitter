@@ -3,6 +3,7 @@
  * 负责解析 Markdown 文档并提供 Agent 工具接口
  */
 
+import { readFile } from 'fs/promises';
 import { 
   LineType, 
   LineNode, 
@@ -117,8 +118,20 @@ export class ShadowDocEngine implements IShadowDocEngine {
   private inCodeBlock: boolean = false;
 
   constructor(docId: string, markdownContent: string) {
+    if (typeof markdownContent !== 'string') {
+      throw new TypeError(`markdownContent must be a string, got ${typeof markdownContent}`);
+    }
     this.rawLines = markdownContent.split('\n');
     this.document = this.parseDocument(docId);
+  }
+
+  /**
+   * 从文件加载 Markdown 并创建引擎实例
+   */
+  static async fromFile(filePath: string, docId?: string): Promise<ShadowDocEngine> {
+    const content = await readFile(filePath, 'utf-8');
+    const id = docId || filePath.split('/').pop()?.replace(/\.md$/i, '') || 'doc';
+    return new ShadowDocEngine(id, content);
   }
 
   /**

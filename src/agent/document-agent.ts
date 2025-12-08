@@ -3,6 +3,7 @@
  * 基于 LangGraph 的文档处理 Agent
  */
 
+import { readFile } from 'fs/promises';
 import { ChatOpenAI } from '@langchain/openai';
 import { HumanMessage, AIMessage, BaseMessage, SystemMessage } from '@langchain/core/messages';
 import { StateGraph, END, START, Annotation } from '@langchain/langgraph';
@@ -10,6 +11,18 @@ import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ShadowDocEngine } from '../engine/shadow-doc-engine';
 import { createShadowDocTools } from '../tools/shadow-doc-tools';
 import { SplitInstruction, ProcessedBookArtifact } from '../types';
+
+/**
+ * 处理选项接口
+ */
+export interface ProcessOptions {
+  docId?: string;
+  modelName?: string;
+  temperature?: number;
+  apiKey?: string;
+  baseURL?: string;
+  userPrompt?: string;
+}
 
 /**
  * Agent 状态定义
@@ -45,7 +58,6 @@ const SYSTEM_PROMPT = `你是一个专业的文档结构分析专家。你的任
 1. **骨架分析阶段**：首先调用 get_document_skeleton 获取文档的整体结构
 2. **详细扫描阶段**：使用 scan_shadow_window 查看关键区域的上下文
 3. **内容检查阶段**：必要时使用 inspect_raw_content 查看原始内容
-4. **搜索定位阶段**：使用 search_pattern 定位特定内容
 5. **元数据提取**：使用 record_metadata 记录识别到的元数据
 6. **拆分规划阶段**：使用 create_split_instruction 创建拆分指令
 
@@ -53,13 +65,20 @@ const SYSTEM_PROMPT = `你是一个专业的文档结构分析专家。你的任
 
 - **低成本优先**：优先使用 get_document_skeleton 和 scan_shadow_window
 - **按需深入**：只有确实需要时才使用 inspect_raw_content
-- **精准定位**：使用 search_pattern 快速找到目标内容
+- **定位**：使用 search_pattern 快速找到特定目标内容
+
+## 拆分粒度建议：
+
+- **Part/部分**：作为顶级拆分单元（level: 1）
+- **Chapter/章**：作为主要拆分单元（level: 2）
+- **前言、序言、附录**：作为独立单元
+- **不要拆分**：章节内的小节
 
 ## 输出要求：
 
 1. 识别文档的标题、作者等元数据
-2. 分析文档的章节结构
-3. 为每个主要章节创建拆分指令
+2. 基于 TOC 分析文档的章节结构
+3. 只为 TOC 中定义的章节创建拆分指令
 4. 标记可能的噪声内容（页码、页眉等）
 
 请开始分析文档。`;
@@ -147,14 +166,7 @@ export function createDocumentAgent(
  */
 export async function processDocument(
   markdownContent: string,
-  options: {
-    docId?: string;
-    modelName?: string;
-    temperature?: number;
-    apiKey?: string;
-    baseURL?: string;
-    userPrompt?: string;
-  } = {}
+  options: ProcessOptions = {}
 ): Promise<{
   messages: BaseMessage[];
   metadata: Partial<ProcessedBookArtifact['metadata']>;
@@ -265,22 +277,21 @@ function extractSplitInstructionsFromMessages(
  */
 export async function* streamProcessDocument(
   markdownContent: string,
-  options: {
-    docId?: string;
-    modelName?: string;
-    temperature?: number;
-    apiKey?: string;
-    baseURL?: string;
-    userPrompt?: string;
-  } = {}
+  options: ProcessOptions = {}
 ): AsyncGenerator<{
-  type: 'message' | 'tool_call' | 'tool_result' | 'complete';
+  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine';
   content: unknown;
 }> {
   const docId = options.docId || `doc_${Date.now()}`;
   
   // 创建引擎
   const engine = new ShadowDocEngine(docId, markdownContent);
+  
+  // 返回引擎实例供后续使用
+  yield {
+    type: 'engine',
+    content: engine,
+  };
   
   // 创建 Agent
   const agent = createDocumentAgent(engine, {
@@ -335,4 +346,43 @@ export async function* streamProcessDocument(
     type: 'complete',
     content: null,
   };
+}
+
+/**
+ * 从文件流式处理文档
+ */
+export async function* streamProcessFile(
+  filePath: string,
+  options: ProcessOptions = {}
+): AsyncGenerator<{
+  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine';
+  content: unknown;
+}> {
+  // 读取文件内容
+  const content = await readFile(filePath, 'utf-8');
+  const docId = options.docId || filePath.split('/').pop()?.replace(/\.md$/i, '') || 'doc';
+  
+  // 使用已有的流式处理函数
+  yield* streamProcessDocument(content, { ...options, docId });
+}
+
+/**
+ * 从文件处理文档
+ */
+export async function processFile(
+  filePath: string,
+  options: ProcessOptions = {}
+): Promise<{
+  messages: BaseMessage[];
+  metadata: Partial<ProcessedBookArtifact['metadata']>;
+  splitInstructions: SplitInstruction[];
+  engine: ShadowDocEngine;
+}> {
+  const content = await readFile(filePath, 'utf-8');
+  const docId = options.docId || filePath.split('/').pop()?.replace(/\.md$/i, '') || 'doc';
+  
+  const result = await processDocument(content, { ...options, docId });
+  const engine = new ShadowDocEngine(docId, content);
+  
+  return { ...result, engine };
 }
