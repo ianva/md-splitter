@@ -162,32 +162,37 @@ async function agentExample() {
           const call = event.content as { name: string; args: Record<string, unknown> };
           console.log(`🔧 调用工具: ${call.name}`);
           
-          // 收集拆分指令
-          if (call.name === 'create_split_instruction') {
+          // 收集批量拆分指令
+          if (call.name === 'create_split_instructions') {
             const args = call.args as {
-              id: string;
-              startLine: number;
-              endLine: number;
-              chapterTitle: string;
-              chapterLevel: number;
-              breadcrumb?: string[];
-              removeNoise?: boolean;
+              instructions: Array<{
+                id: string;
+                startLine: number;
+                endLine: number;
+                chapterTitle: string;
+                chapterLevel: number;
+                breadcrumb?: string[];
+                removeNoise?: boolean;
+              }>;
             };
-            collectedInstructions.push({
-              id: args.id,
-              startLine: args.startLine,
-              endLine: args.endLine,
-              context: {
-                bookTitle: collectedMetadata.title || '',
-                chapterTitle: args.chapterTitle,
-                chapterLevel: args.chapterLevel,
-                breadcrumb: args.breadcrumb || [],
-              },
-              cleaningRules: {
-                removeNoiseLines: args.removeNoise ?? true,
-                fixBrokenTables: false,
-              },
-            });
+            for (const inst of args.instructions) {
+              collectedInstructions.push({
+                id: inst.id,
+                startLine: inst.startLine,
+                endLine: inst.endLine,
+                context: {
+                  bookTitle: collectedMetadata.title || '',
+                  chapterTitle: inst.chapterTitle,
+                  chapterLevel: inst.chapterLevel,
+                  breadcrumb: inst.breadcrumb || [],
+                },
+                cleaningRules: {
+                  removeNoiseLines: inst.removeNoise ?? true,
+                  fixBrokenTables: false,
+                },
+              });
+            }
+            console.log(`   📝 创建了 ${args.instructions.length} 个拆分指令`);
           }
           
           // 收集元数据

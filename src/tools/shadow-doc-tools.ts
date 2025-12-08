@@ -175,40 +175,45 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
   );
 
   /**
-   * 工具 6: 创建拆分指令
+   * 工具 6: 批量创建拆分指令
    */
-  const createSplitInstruction = tool(
-    async ({ id, startLine, endLine, chapterTitle, chapterLevel, breadcrumb, removeNoise }) => {
-      return JSON.stringify({
-        status: 'instruction_created',
-        instruction: {
-          id,
-          startLine,
-          endLine,
-          context: {
-            chapterTitle,
-            chapterLevel,
-            breadcrumb: breadcrumb || [],
-          },
-          cleaningRules: {
-            removeNoiseLines: removeNoise ?? true,
-            fixBrokenTables: false,
-          },
+  const createSplitInstructions = tool(
+    async ({ instructions }) => {
+      const results = instructions.map(inst => ({
+        id: inst.id,
+        startLine: inst.startLine,
+        endLine: inst.endLine,
+        context: {
+          chapterTitle: inst.chapterTitle,
+          chapterLevel: inst.chapterLevel,
+          breadcrumb: inst.breadcrumb || [],
         },
+        cleaningRules: {
+          removeNoiseLines: inst.removeNoise ?? true,
+          fixBrokenTables: false,
+        },
+      }));
+      
+      return JSON.stringify({
+        status: 'instructions_created',
+        count: results.length,
+        instructions: results,
       }, null, 2);
     },
     {
-      name: 'create_split_instruction',
-      description: `创建一个拆分指令，定义如何切分文档的某个部分。
-指定起止行号、章节标题、层级和面包屑导航。`,
+      name: 'create_split_instructions',
+      description: `批量创建拆分指令，一次性定义所有章节的切分方案。
+请在分析完文档结构后，一次性提交所有拆分指令。`,
       schema: z.object({
-        id: z.string().describe('切片的语义ID，如 "chapter_01"'),
-        startLine: z.number().describe('起始行号（包含）'),
-        endLine: z.number().describe('结束行号（包含）'),
-        chapterTitle: z.string().describe('章节标题'),
-        chapterLevel: z.number().describe('章节层级 (1-6)'),
-        breadcrumb: z.array(z.string()).nullable().optional().describe('面包屑导航路径'),
-        removeNoise: z.boolean().nullable().optional().describe('是否移除噪声行'),
+        instructions: z.array(z.object({
+          id: z.string().describe('切片的语义ID，如 "chapter_01"'),
+          startLine: z.number().describe('起始行号（包含）'),
+          endLine: z.number().describe('结束行号（包含）'),
+          chapterTitle: z.string().describe('章节标题'),
+          chapterLevel: z.number().describe('章节层级 (1-6)'),
+          breadcrumb: z.array(z.string()).nullable().optional().describe('面包屑导航路径'),
+          removeNoise: z.boolean().nullable().optional().describe('是否移除噪声行'),
+        })).describe('拆分指令数组'),
       }),
     }
   );
@@ -219,7 +224,7 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
     inspectRawContent,
     searchPattern,
     recordMetadata,
-    createSplitInstruction,
+    createSplitInstructions,
   ];
 }
 
@@ -232,5 +237,5 @@ export const TOOL_NAMES = {
   INSPECT_RAW: 'inspect_raw_content',
   SEARCH_PATTERN: 'search_pattern',
   RECORD_METADATA: 'record_metadata',
-  CREATE_SPLIT: 'create_split_instruction',
+  CREATE_SPLITS: 'create_split_instructions',
 } as const;
