@@ -167,10 +167,10 @@ export async function processDocument(
   
   // 创建 Agent
   const agent = createDocumentAgent(engine, {
-    modelName: options.modelName,
+    modelName: options.modelName || process.env.OPENAI_MODEL,
     temperature: options.temperature,
-    apiKey: options.apiKey,
-    baseURL: options.baseURL,
+    apiKey: options.apiKey || process.env.OPENAI_API_KEY,
+    baseURL: options.baseURL || process.env.OPENAI_BASE_URL,
   });
 
   // 初始消息
