@@ -75,10 +75,12 @@ function detectLineType(line: string): { type: LineType; indentLevel: number } {
     return { type: LineType.TOC_ITEM, indentLevel: 0 };
   }
   
-  // 噪声 (页码、页眉)
-  if (trimmed.match(/^(Page|第)\s*\d+/i) || 
-      trimmed.match(/^\d+$/) ||
-      trimmed.match(/^[-—]+\s*\d+\s*[-—]+$/)) {
+  // 噪声 (页码、页眉) - 排除 # 开头的标题
+  if (!trimmed.startsWith('#') && (
+      trimmed.match(/^(Page|第)\s*\d+\s*$/i) || 
+      trimmed.match(/^\d+\s*$/) ||
+      trimmed.match(/^[-—]+\s*\d+\s*[-—]+$/)
+  )) {
     return { type: LineType.NOISE, indentLevel: 0 };
   }
   
