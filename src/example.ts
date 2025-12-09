@@ -84,14 +84,17 @@ async function outputSplitFiles(
   // 输出元数据文件
   const metaContent = {
     ...metadata,
-    chapters: instructions.map(inst => ({
-      id: inst.id,
-      filename: `${inst.id}.md`,
-      title: inst.context.chapterTitle,
-      level: inst.context.chapterLevel,
-      breadcrumb: inst.context.breadcrumb,
-      lineRange: [inst.startLine, inst.endLine],
-    })),
+    chapters: instructions.map((inst, index) => {
+      const seq = String(index).padStart(2, '0');
+      return {
+        id: inst.id,
+        filename: `${seq}_${inst.id}.md`,
+        title: inst.context.chapterTitle,
+        level: inst.context.chapterLevel,
+        breadcrumb: inst.context.breadcrumb,
+        lineRange: [inst.startLine, inst.endLine],
+      };
+    }),
   };
   await writeFile(
     join(outputDir, 'meta.json'),
@@ -101,7 +104,9 @@ async function outputSplitFiles(
   console.log(`📄 已生成: meta.json`);
   
   // 输出每个章节文件
-  for (const inst of instructions) {
+  for (let i = 0; i < instructions.length; i++) {
+    const inst = instructions[i];
+    const seq = String(i).padStart(2, '0');
     const content = engine.extractChunk(
       inst.startLine,
       inst.endLine,
@@ -120,7 +125,7 @@ async function outputSplitFiles(
       '',
     ].join('\n');
     
-    const filename = `${inst.id}.md`;
+    const filename = `${seq}_${inst.id}.md`;
     await writeFile(join(outputDir, filename), header + content, 'utf-8');
     console.log(`📄 已生成: ${filename}`);
   }

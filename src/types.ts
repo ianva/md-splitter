@@ -84,6 +84,9 @@ export interface SplitInstruction {
   /** 该切片的语义 ID (e.g. "chapter_01") */
   id: string;
   
+  /** 章节类型 */
+  chapterType?: ChapterType;
+  
   /** 起始行号 (Inclusive) */
   startLine: number;
   
@@ -119,6 +122,56 @@ export interface TocItem {
   lineIndex: number;
   children?: TocItem[];
 }
+
+/**
+ * 章节类型枚举
+ */
+export type ChapterType = 
+  // === 封面和版权 ===
+  | 'cover'               // 封面
+  | 'title-page'          // 扉页
+  | 'copyright-page'      // 版权页
+  | 'colophon'            // 版本记录页
+  // === 前言部分 ===
+  | 'dedication'          // 献词页
+  | 'epigraph'            // 题词/引言页
+  | 'foreword'            // 序言（通常由非作者撰写）
+  | 'preface'             // 自序（通常由作者撰写）
+  | 'introduction'        // 导言/引论
+  | 'preamble'            // 绪论
+  | 'acknowledgements'    // 致谢页
+  // === 正文 ===
+  | 'part'                // 部分分隔页
+  | 'chapter'             // 章节
+  | 'text'                // 正文（通用）
+  // === 后记部分 ===
+  | 'afterword'           // 后记/跋
+  | 'epilogue'            // 尾声/结语
+  | 'conclusion'          // 结论
+  // === 附录和索引 ===
+  | 'appendix'            // 附录
+  | 'notes'               // 注释/脚注/尾注
+  | 'glossary'            // 术语表
+  | 'bibliography'        // 参考文献
+  | 'index'               // 索引页
+  // === 目录和列表 ===
+  | 'toc'                 // 目录
+  | 'loi'                 // 插图列表
+  | 'lot'                 // 表格列表
+  // === 合并类型 ===
+  | 'front-matter'        // 合并的前置内容（level 2）
+  | 'title-matter'        // 合并的封面版权部分（level 1）
+  | 'prelims'             // 合并的前言部分（level 1）
+  // === 其他 ===
+  | 'other';              // 其他未分类
+
+/**
+ * 前置内容合并级别
+ * 0 = none:  不合并，每个部分单独拆分，无法识别的标记为 'other'
+ * 1 = group: 按类别分组合并（title-matter + prelims + toc）
+ * 2 = all:   全部合并为一个 front-matter（TOC 之前所有内容）
+ */
+export type FrontMatterLevel = 0 | 1 | 2;
 
 export interface ChapterInfo {
   id: string;

@@ -22,6 +22,12 @@ export interface ProcessOptions {
   apiKey?: string;
   baseURL?: string;
   userPrompt?: string;
+  /** TOC 行号范围 [startLine, endLine]，帮助 LLM 识别目录位置 */
+  tocRange?: [number, number];
+  /** 前置内容合并级别: 0=不合并, 1=按类别分组, 2=全部合并 */
+  frontMatterLevel?: 0 | 1 | 2;
+  /** 是否将 Part 单独拆分为文件，默认 false（仅在章节命名中体现） */
+  splitPart?: boolean;
 }
 
 /**
@@ -49,9 +55,14 @@ const AgentStateAnnotation = Annotation.Root({
 type AgentState = typeof AgentStateAnnotation.State;
 
 /**
- * 系统提示词
+ * 生成系统提示词
  */
-const SYSTEM_PROMPT = `你是一个专业的文档结构分析专家。你的任务是分析 Markdown 文档，提取元数据，并生成拆分计划。
+function generateSystemPrompt(
+  frontMatterLevel: 0 | 1 | 2 = 1,
+  tocInfo?: { range: [number, number]; content: string },
+  splitPart: boolean = false
+): string {
+  const basePrompt = `你是一个专业的文档结构分析专家。你的任务是分析 Markdown 文档，提取元数据，并生成拆分计划。
 
 ## 核心原则：完整覆盖
 
@@ -74,26 +85,81 @@ const SYSTEM_PROMPT = `你是一个专业的文档结构分析专家。你的任
 - **按需深入**：只有确实需要时才使用 inspect_raw_content
 - **定位**：使用 search_pattern 快速找到特定目标内容
 
-## 拆分结构建议：
+`;
 
-1. **前置内容**（TOC 之前，可单独拆分）：
-   - title_page: 封面/书名页（第0行开始）
-   - copyright: 版权页
-   - special_thanks: 致谢
-   - disclaimer: 免责声明
-   - toc: 目录本身
+  // 根据前置内容合并级别生成不同的指导
+  let frontMatterGuide = '';
+  
+  if (frontMatterLevel === 0) {
+    frontMatterGuide = `## 前置内容处理（级别 0：不合并）
 
-2. **正文内容**（严格按 TOC 章节拆分）：
-   - **只拆分 TOC 中列出的章节**
-   - Part/部分：作为顶级拆分单元（level: 1）
-   - Chapter/章：作为主要拆分单元（level: 2）
-   - **不要拆分章节内的小节**，即使它们有标题也不单独拆分
-   - 章节内的所有内容（包括小节标题）都属于该章节
+TOC 之前的内容应尽量识别并单独拆分：
+- cover: 封面
+- title-page: 扉页
+- copyright-page: 版权页
+- dedication: 献词
+- foreword: 序言
+- preface: 自序
+- acknowledgements: 致谢
+- toc: 目录
 
-3. **后置内容**（如果 TOC 中有列出则拆分）：
-   - references: 参考文献
-   - index: 索引
-   - appendix: 附录
+无法明确分类的内容使用 chapterType: 'other'。
+
+`;
+  } else if (frontMatterLevel === 1) {
+    frontMatterGuide = `## 前置内容处理（级别 1：按类别分组）
+
+TOC 之前的内容按类别合并为以下几个部分：
+1. **title-matter**: 封面、扉页、版权页等书籍信息（从第0行开始）
+2. **prelims**: 献词、序言、自序、致谢等前言内容（如果存在）
+3. **toc**: 目录单独作为一个拆分
+
+如果某些内容无法归类，合并到最近的分组中。
+
+`;
+  } else {
+    frontMatterGuide = `## 前置内容处理（级别 2：全部合并）
+
+将 TOC 之前的所有内容（包括封面、版权、序言等）合并为一个拆分：
+- id: front-matter
+- chapterType: front-matter
+- 从第 0 行开始，到 TOC 结束行
+
+`;
+  }
+
+  // 根据 splitPart 生成正文拆分指导
+  let mainContentGuide = '';
+  if (splitPart) {
+    mainContentGuide = `## 正文内容（严格按 TOC 章节拆分）：
+
+- **只拆分 TOC 中列出的章节**
+- Part/部分：作为顶级拆分单元（level: 1），单独拆分为文件
+- Chapter/章：作为主要拆分单元（level: 2）
+- **不要拆分章节内的小节**，即使它们有标题也不单独拆分
+- 章节内的所有内容（包括小节标题）都属于该章节
+- 章节 ID 格式：part1_chapter_01（体现所属 Part）
+
+`;
+  } else {
+    mainContentGuide = `## 正文内容（严格按 TOC 章节拆分）：
+
+- **只拆分 TOC 中列出的 Chapter/章节**
+- **Part/部分不单独拆分为文件**，Part 的内容合并到其下第一个章节
+- Chapter/章：作为主要拆分单元（level: 2）
+- **不要拆分章节内的小节**，即使它们有标题也不单独拆分
+- 章节内的所有内容（包括小节标题）都属于该章节
+- 章节 ID 格式：part1_chapter_01（在 ID 中体现所属 Part）
+
+`;
+  }
+
+  const restPrompt = `## 后置内容（如果 TOC 中有列出则拆分）：
+
+- references/bibliography: 参考文献
+- index: 索引
+- appendix: 附录
+- glossary: 术语表
 
 ## 处理不完整文档：
 
@@ -106,9 +172,29 @@ const SYSTEM_PROMPT = `你是一个专业的文档结构分析专家。你的任
 1. 识别文档的标题、作者等元数据
 2. 确保拆分覆盖从第 0 行到最后一行的所有内容
 3. 基于 TOC 分析文档的章节结构
-4. 为所有部分创建拆分指令，包括前置内容和后置内容
+4. 为所有部分创建拆分指令
 
 请开始分析文档。`;
+
+  // 如果提供了 TOC 信息，添加到提示词中
+  let tocSection = '';
+  if (tocInfo) {
+    const [tocStart, tocEnd] = tocInfo.range;
+    tocSection = `
+
+## TOC 信息（已提供）
+
+位置：行 ${tocStart}-${tocEnd}
+
+TOC 内容：
+${tocInfo.content}
+
+请基于以上目录内容进行拆分。目录之前的内容（第0行到第${tocStart - 1}行）作为前置内容处理。
+`;
+  }
+
+  return basePrompt + frontMatterGuide + mainContentGuide + restPrompt + tocSection;
+}
 
 /**
  * 创建文档处理 Agent
@@ -120,8 +206,18 @@ export function createDocumentAgent(
     temperature?: number;
     apiKey?: string;
     baseURL?: string;
+    frontMatterLevel?: 0 | 1 | 2;
+    tocInfo?: { range: [number, number]; content: string };
+    splitPart?: boolean;
   } = {}
 ) {
+  // 生成系统提示词
+  const systemPrompt = generateSystemPrompt(
+    options.frontMatterLevel ?? 1,
+    options.tocInfo,
+    options.splitPart ?? false
+  );
+  
   // 创建 LLM
   const llm = new ChatOpenAI({
     modelName: options.modelName || process.env.OPENAI_API_KEY,
@@ -147,7 +243,7 @@ export function createDocumentAgent(
     
     // 如果是初始状态，添加系统提示
     const allMessages = messages.length === 0 || !(messages[0] instanceof SystemMessage)
-      ? [new SystemMessage(SYSTEM_PROMPT), ...messages]
+      ? [new SystemMessage(systemPrompt), ...messages]
       : messages;
     
     const response = await llmWithTools.invoke(allMessages);
@@ -225,18 +321,31 @@ export async function processDocument(
   // 创建引擎
   const engine = new ShadowDocEngine(docId, markdownContent);
   
+  // 如果指定了 TOC 范围，提取 TOC 内容
+  let tocInfo: { range: [number, number]; content: string } | undefined;
+  if (options.tocRange) {
+    const [tocStart, tocEnd] = options.tocRange;
+    const tocContent = await engine.inspectRawContent(
+      Array.from({ length: tocEnd - tocStart + 1 }, (_, i) => tocStart + i)
+    );
+    tocInfo = { range: options.tocRange, content: tocContent };
+  }
+  
   // 创建 Agent
   const agent = createDocumentAgent(engine, {
     modelName: options.modelName || process.env.OPENAI_MODEL,
     temperature: options.temperature,
     apiKey: options.apiKey || process.env.OPENAI_API_KEY,
     baseURL: options.baseURL || process.env.OPENAI_BASE_URL,
+    frontMatterLevel: options.frontMatterLevel,
+    tocInfo,
+    splitPart: options.splitPart,
   });
 
-  // 初始消息
+  // 构建初始消息 (processDocument)
   const userMessage = options.userPrompt || '请分析这个文档的结构，提取元数据，并生成拆分计划。';
   
-  // 运行 Agent
+  // 运行 Agent (processDocument)
   const result = await agent.invoke({
     messages: [new HumanMessage(userMessage)],
   });
@@ -346,15 +455,28 @@ export async function* streamProcessDocument(
     content: engine,
   };
   
+  // 如果指定了 TOC 范围，提取 TOC 内容
+  let tocInfo: { range: [number, number]; content: string } | undefined;
+  if (options.tocRange) {
+    const [tocStart, tocEnd] = options.tocRange;
+    const tocContent = await engine.inspectRawContent(
+      Array.from({ length: tocEnd - tocStart + 1 }, (_, i) => tocStart + i)
+    );
+    tocInfo = { range: options.tocRange, content: tocContent };
+  }
+  
   // 创建 Agent
   const agent = createDocumentAgent(engine, {
     modelName: options.modelName,
     temperature: options.temperature,
     apiKey: options.apiKey,
     baseURL: options.baseURL,
+    frontMatterLevel: options.frontMatterLevel,
+    tocInfo,
+    splitPart: options.splitPart,
   });
 
-  // 初始消息
+  // 构建初始消息 (streamProcessDocument)
   const userMessage = options.userPrompt || '请分析这个文档的结构，提取元数据，并生成拆分计划。';
   
   // 流式运行

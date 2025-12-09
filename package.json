@@ -4,11 +4,14 @@
   "description": "ShadowDoc Engine - 让 LLM 以极低成本处理大型 Markdown 文档的智能引擎",
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "mdsp": "./dist/mdsp"
+  },
   "scripts": {
     "dev": "bun run src/index.ts",
-    "build": "bun build src/index.ts --outdir dist --target node",
-    "test": "bun test",
-    "example": "bun run src/example.ts"
+    "build": "bun build src/cli.ts --compile --outfile dist/mdsp",
+    "link": "mkdir -p ~/bin && ln -sf $(pwd)/dist/mdsp ~/bin/mdsp",
+    "test": "bun test"
   },
   "dependencies": {
     "@langchain/core": "^0.3.0",

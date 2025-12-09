@@ -1,0 +1,298 @@
+#!/usr/bin/env bun
+/**
+ * ShadowDoc CLI - mdsp 命令行工具
+ * 用于将 Markdown 文档拆分到指定目录
+ */
+
+import { mkdir, writeFile } from 'fs/promises';
+import { join, resolve, basename } from 'path';
+import { parseArgs } from 'util';
+import { streamProcessFile } from './agent/document-agent';
+import { ShadowDocEngine } from './engine/shadow-doc-engine';
+import { SplitInstruction, ProcessedBookArtifact } from './types';
+
+const VERSION = '0.1.0';
+
+const HELP_TEXT = `
+mdsp - ShadowDoc Markdown 文档拆分工具
+
+用法:
+  mdsp <input-file> [output-dir] [options]
+
+参数:
+  <input-file>          要处理的 Markdown 文件路径
+  [output-dir]          输出目录 (默认: ./output)，也可用 -o 指定
+
+选项:
+  -o, --output <dir>    输出目录 (会覆盖第二个参数)
+  -t, --toc <range>     TOC 行号范围，格式: start-end (如 41-62)
+  -f, --front <level>   前置内容合并级别 (默认: 1)
+                        0 = 不合并，每个部分单独拆分
+                        1 = 按类别分组 (title-matter + prelims + toc)
+                        2 = 全部合并为 front-matter
+  -p, --split-part      将 Part 单独拆分为文件 (默认: 不拆分，仅在章节命名中体现)
+  -m, --model <name>    OpenAI 模型名称 (默认: 环境变量 OPENAI_MODEL)
+  -q, --quiet           静默模式，只输出错误信息
+  -v, --version         显示版本号
+  -h, --help            显示帮助信息
+
+环境变量:
+  OPENAI_API_KEY        OpenAI API 密钥 (必需)
+  OPENAI_MODEL          默认模型名称
+  OPENAI_BASE_URL       API 基础 URL (可选)
+
+示例:
+  mdsp document.md                      # 输出到 ./output
+  mdsp document.md ./chapters           # 输出到 ./chapters
+  mdsp document.md -t 41-62             # 指定 TOC 行号范围
+  mdsp document.md -f 2                 # 前置内容全部合并
+  mdsp document.md ./out -m gpt-4o-mini # 指定输出目录和模型
+`;
+
+interface CliOptions {
+  input: string;
+  output: string;
+  model: string;
+  quiet: boolean;
+  tocRange?: [number, number];
+  frontMatterLevel: 0 | 1 | 2;
+  splitPart: boolean;
+}
+
+function parseCliArgs(): CliOptions | null {
+  try {
+    const { values, positionals } = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        output: { type: 'string', short: 'o' },
+        toc: { type: 'string', short: 't' },
+        front: { type: 'string', short: 'f', default: '1' },
+        'split-part': { type: 'boolean', short: 'p', default: false },
+        model: { type: 'string', short: 'm', default: process.env.OPENAI_MODEL || 'gemini-2.5-flash' },
+        quiet: { type: 'boolean', short: 'q', default: false },
+        version: { type: 'boolean', short: 'v', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+      allowPositionals: true,
+    });
+
+    if (values.version) {
+      console.log(`mdsp v${VERSION}`);
+      return null;
+    }
+
+    if (values.help || positionals.length === 0) {
+      console.log(HELP_TEXT);
+      return null;
+    }
+
+    // 确定输出目录：-o 优先，否则用第二个位置参数，最后默认 ./output
+    let output = './output';
+    if (values.output) {
+      output = values.output as string;
+    } else if (positionals.length > 1) {
+      output = positionals[1];
+    }
+
+    // 解析 TOC 行号范围
+    let tocRange: [number, number] | undefined;
+    if (values.toc) {
+      const match = (values.toc as string).match(/^(\d+)-(\d+)$/);
+      if (match) {
+        tocRange = [parseInt(match[1], 10), parseInt(match[2], 10)];
+      } else {
+        console.error('TOC 范围格式错误，应为: start-end (如 41-62)');
+        process.exit(1);
+      }
+    }
+
+    // 解析前置内容合并级别
+    const frontLevel = parseInt(values.front as string, 10);
+    if (![0, 1, 2].includes(frontLevel)) {
+      console.error('前置内容合并级别错误，应为: 0, 1, 或 2');
+      process.exit(1);
+    }
+
+    return {
+      input: positionals[0],
+      output,
+      model: values.model as string,
+      quiet: values.quiet as boolean,
+      tocRange,
+      frontMatterLevel: frontLevel as 0 | 1 | 2,
+      splitPart: values['split-part'] as boolean,
+    };
+  } catch (error) {
+    console.error('参数解析错误:', (error as Error).message);
+    console.log('使用 --help 查看帮助信息');
+    process.exit(1);
+  }
+}
+
+function log(quiet: boolean, ...args: unknown[]) {
+  if (!quiet) {
+    console.log(...args);
+  }
+}
+
+async function outputSplitFiles(
+  engine: ShadowDocEngine,
+  instructions: SplitInstruction[],
+  metadata: Partial<ProcessedBookArtifact['metadata']>,
+  outputDir: string,
+  quiet: boolean
+) {
+  await mkdir(outputDir, { recursive: true });
+  
+  // 根据文件数量决定序列号位数
+  const padLength = instructions.length < 10 ? 1 : instructions.length < 100 ? 2 : 3;
+  const formatSeq = (i: number) => String(i).padStart(padLength, '0');
+  
+  // 输出元数据文件
+  const metaContent = {
+    ...metadata,
+    chapters: instructions.map((inst, index) => ({
+      id: inst.id,
+      filename: `${formatSeq(index)}_${inst.id}.md`,
+      title: inst.context.chapterTitle,
+      level: inst.context.chapterLevel,
+      breadcrumb: inst.context.breadcrumb,
+      lineRange: [inst.startLine, inst.endLine],
+    })),
+  };
+  
+  await writeFile(
+    join(outputDir, 'meta.json'),
+    JSON.stringify(metaContent, null, 2),
+    'utf-8'
+  );
+  log(quiet, `📄 meta.json`);
+  
+  // 输出每个章节文件
+  for (let i = 0; i < instructions.length; i++) {
+    const inst = instructions[i];
+    const content = engine.extractChunk(
+      inst.startLine,
+      inst.endLine,
+      inst.cleaningRules?.removeNoiseLines ?? true
+    );
+    
+    const filename = `${formatSeq(i)}_${inst.id}.md`;
+    await writeFile(join(outputDir, filename), content, 'utf-8');
+    log(quiet, `📄 ${filename}`);
+  }
+}
+
+async function main() {
+  const options = parseCliArgs();
+  if (!options) {
+    process.exit(0);
+  }
+
+  const { input, output, model, quiet, tocRange, frontMatterLevel, splitPart } = options;
+  const inputPath = resolve(input);
+  const outputDir = resolve(output);
+
+  // 检查 API Key
+  if (!process.env.OPENAI_API_KEY) {
+    console.error('❌ 错误: 未设置 OPENAI_API_KEY 环境变量');
+    process.exit(1);
+  }
+
+  log(quiet, `📖 输入文件: ${inputPath}`);
+  log(quiet, `📁 输出目录: ${outputDir}`);
+  log(quiet, `🤖 使用模型: ${model}`);
+  log(quiet, `📋 前置合并: level ${frontMatterLevel}`);
+  log(quiet, `📦 Part 拆分: ${splitPart ? '是' : '否'}`);
+  if (tocRange) {
+    log(quiet, `📑 TOC 范围: 行 ${tocRange[0]}-${tocRange[1]}`);
+  }
+  log(quiet, '');
+
+  const collectedInstructions: SplitInstruction[] = [];
+  let collectedMetadata: Partial<ProcessedBookArtifact['metadata']> = {};
+  let engine: ShadowDocEngine | null = null;
+
+  try {
+    const stream = streamProcessFile(inputPath, {
+      modelName: model,
+      tocRange,
+      frontMatterLevel,
+      splitPart,
+      userPrompt: '请分析这个文档的结构，识别书名、作者，并为每个章节创建拆分指令。',
+    });
+
+    for await (const event of stream) {
+      switch (event.type) {
+        case 'engine':
+          engine = event.content as ShadowDocEngine;
+          break;
+        case 'tool_call': {
+          const call = event.content as { name: string; args: Record<string, unknown> };
+          log(quiet, `🔧 ${call.name}`);
+          
+          if (call.name === 'create_split_instructions') {
+            const args = call.args as {
+              instructions: Array<{
+                id: string;
+                startLine: number;
+                endLine: number;
+                chapterTitle: string;
+                chapterLevel: number;
+                breadcrumb?: string[];
+                removeNoise?: boolean;
+              }>;
+            };
+            for (const inst of args.instructions) {
+              collectedInstructions.push({
+                id: inst.id,
+                startLine: inst.startLine,
+                endLine: inst.endLine,
+                context: {
+                  bookTitle: collectedMetadata.title || '',
+                  chapterTitle: inst.chapterTitle,
+                  chapterLevel: inst.chapterLevel,
+                  breadcrumb: inst.breadcrumb || [],
+                },
+                cleaningRules: {
+                  removeNoiseLines: inst.removeNoise ?? true,
+                  fixBrokenTables: false,
+                },
+              });
+            }
+            log(quiet, `   📝 ${args.instructions.length} 个拆分指令`);
+          }
+          
+          if (call.name === 'record_metadata') {
+            const args = call.args as { title?: string; authors?: string[] };
+            if (args.title) collectedMetadata.title = args.title;
+            if (args.authors) collectedMetadata.authors = args.authors;
+          }
+          break;
+        }
+      }
+    }
+
+    if (collectedInstructions.length > 0 && engine) {
+      log(quiet, '');
+      log(quiet, `📁 输出到 ${outputDir}:`);
+      await outputSplitFiles(
+        engine,
+        collectedInstructions,
+        collectedMetadata,
+        outputDir,
+        quiet
+      );
+      log(quiet, '');
+      log(quiet, `✅ 完成! 共 ${collectedInstructions.length} 个文件`);
+    } else {
+      console.error('❌ 未生成拆分指令');
+      process.exit(1);
+    }
+  } catch (error) {
+    console.error('❌ 处理失败:', (error as Error).message);
+    process.exit(1);
+  }
+}
+
+main();
