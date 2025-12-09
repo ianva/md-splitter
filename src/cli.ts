@@ -33,6 +33,7 @@ mdsp - ShadowDoc Markdown 文档拆分工具
   -p, --split-part      将 Part 单独拆分为文件 (默认: 不拆分，仅在章节命名中体现)
   -m, --model <name>    OpenAI 模型名称 (默认: 环境变量 OPENAI_MODEL)
   -q, --quiet           静默模式，只输出错误信息
+  -l, --log             调试模式，输出完整的 LLM 交互日志
   -v, --version         显示版本号
   -h, --help            显示帮助信息
 
@@ -54,6 +55,7 @@ interface CliOptions {
   output: string;
   model: string;
   quiet: boolean;
+  logMode: boolean;
   tocRange?: [number, number];
   frontMatterLevel: 0 | 1 | 2;
   splitPart: boolean;
@@ -70,6 +72,7 @@ function parseCliArgs(): CliOptions | null {
         'split-part': { type: 'boolean', short: 'p', default: false },
         model: { type: 'string', short: 'm', default: process.env.OPENAI_MODEL || 'gemini-2.5-flash' },
         quiet: { type: 'boolean', short: 'q', default: false },
+        log: { type: 'boolean', short: 'l', default: false },
         version: { type: 'boolean', short: 'v', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -121,6 +124,7 @@ function parseCliArgs(): CliOptions | null {
       tocRange,
       frontMatterLevel: frontLevel as 0 | 1 | 2,
       splitPart: values['split-part'] as boolean,
+      logMode: values.log as boolean,
     };
   } catch (error) {
     console.error('参数解析错误:', (error as Error).message);
@@ -189,7 +193,7 @@ async function main() {
     process.exit(0);
   }
 
-  const { input, output, model, quiet, tocRange, frontMatterLevel, splitPart } = options;
+  const { input, output, model, quiet, tocRange, frontMatterLevel, splitPart, logMode } = options;
   const inputPath = resolve(input);
   const outputDir = resolve(output);
 
@@ -207,11 +211,23 @@ async function main() {
   if (tocRange) {
     log(quiet, `📑 TOC 范围: 行 ${tocRange[0]}-${tocRange[1]}`);
   }
+  if (logMode) {
+    log(quiet, `🔍 调试模式: 开启`);
+  }
   log(quiet, '');
 
   const collectedInstructions: SplitInstruction[] = [];
   let collectedMetadata: Partial<ProcessedBookArtifact['metadata']> = {};
   let engine: ShadowDocEngine | null = null;
+
+  const userPrompt = '请分析这个文档的结构，识别书名、作者，并为每个章节创建拆分指令。';
+  
+  if (logMode) {
+    console.log('\n📝 [用户提示词]');
+    console.log('─'.repeat(60));
+    console.log(userPrompt);
+    console.log('─'.repeat(60));
+  }
 
   try {
     const stream = streamProcessFile(inputPath, {
@@ -219,7 +235,7 @@ async function main() {
       tocRange,
       frontMatterLevel,
       splitPart,
-      userPrompt: '请分析这个文档的结构，识别书名、作者，并为每个章节创建拆分指令。',
+      userPrompt,
     });
 
     for await (const event of stream) {
@@ -227,9 +243,36 @@ async function main() {
         case 'engine':
           engine = event.content as ShadowDocEngine;
           break;
+        case 'system_prompt': {
+          if (logMode) {
+            const prompt = event.content as string;
+            console.log('\n🤖 [系统提示词]');
+            console.log('═'.repeat(60));
+            console.log(prompt);
+            console.log('═'.repeat(60));
+          }
+          break;
+        }
+        case 'message': {
+          if (logMode) {
+            const content = event.content as string;
+            console.log('\n📤 [LLM 响应]');
+            console.log('─'.repeat(60));
+            console.log(content);
+            console.log('─'.repeat(60));
+          }
+          break;
+        }
         case 'tool_call': {
           const call = event.content as { name: string; args: Record<string, unknown> };
           log(quiet, `🔧 ${call.name}`);
+          
+          if (logMode) {
+            console.log('\n📥 [工具调用]', call.name);
+            console.log('─'.repeat(60));
+            console.log(JSON.stringify(call.args, null, 2));
+            console.log('─'.repeat(60));
+          }
           
           if (call.name === 'create_split_instructions') {
             const args = call.args as {
@@ -267,6 +310,20 @@ async function main() {
             const args = call.args as { title?: string; authors?: string[] };
             if (args.title) collectedMetadata.title = args.title;
             if (args.authors) collectedMetadata.authors = args.authors;
+          }
+          break;
+        }
+        case 'tool_result': {
+          if (logMode) {
+            const result = event.content as string;
+            console.log('\n📋 [工具结果]');
+            console.log('─'.repeat(60));
+            const parsed = JSON.parse(result);
+            console.log(JSON.stringify(parsed, null, 2).slice(0, 2000));
+            if (JSON.stringify(parsed).length > 2000) {
+              console.log('... (结果已截断)');
+            }
+            console.log('─'.repeat(60));
           }
           break;
         }

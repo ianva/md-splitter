@@ -239,6 +239,16 @@ export class ShadowDocEngine implements IShadowDocEngine {
   }
 
   /**
+   * 获取原始内容（不带行号）
+   */
+  getRawContent(lineIndices: number[]): string {
+    const validIndices = lineIndices.filter(
+      i => i >= 0 && i < this.rawLines.length
+    );
+    return validIndices.map(i => this.rawLines[i]).join('\n');
+  }
+
+  /**
    * 工具 4: 特征搜索
    */
   async searchPattern(

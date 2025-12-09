@@ -321,11 +321,11 @@ export async function processDocument(
   // 创建引擎
   const engine = new ShadowDocEngine(docId, markdownContent);
   
-  // 如果指定了 TOC 范围，提取 TOC 内容
+  // 如果指定了 TOC 范围，提取 TOC 内容（不带行号）
   let tocInfo: { range: [number, number]; content: string } | undefined;
   if (options.tocRange) {
     const [tocStart, tocEnd] = options.tocRange;
-    const tocContent = await engine.inspectRawContent(
+    const tocContent = engine.getRawContent(
       Array.from({ length: tocEnd - tocStart + 1 }, (_, i) => tocStart + i)
     );
     tocInfo = { range: options.tocRange, content: tocContent };
@@ -441,7 +441,7 @@ export async function* streamProcessDocument(
   markdownContent: string,
   options: ProcessOptions = {}
 ): AsyncGenerator<{
-  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine';
+  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine' | 'system_prompt';
   content: unknown;
 }> {
   const docId = options.docId || `doc_${Date.now()}`;
@@ -455,15 +455,28 @@ export async function* streamProcessDocument(
     content: engine,
   };
   
-  // 如果指定了 TOC 范围，提取 TOC 内容
+  // 如果指定了 TOC 范围，提取 TOC 内容（不带行号）
   let tocInfo: { range: [number, number]; content: string } | undefined;
   if (options.tocRange) {
     const [tocStart, tocEnd] = options.tocRange;
-    const tocContent = await engine.inspectRawContent(
+    const tocContent = engine.getRawContent(
       Array.from({ length: tocEnd - tocStart + 1 }, (_, i) => tocStart + i)
     );
     tocInfo = { range: options.tocRange, content: tocContent };
   }
+  
+  // 生成系统提示词
+  const systemPrompt = generateSystemPrompt(
+    options.frontMatterLevel ?? 1,
+    tocInfo,
+    options.splitPart ?? false
+  );
+  
+  // 输出系统提示词
+  yield {
+    type: 'system_prompt',
+    content: systemPrompt,
+  };
   
   // 创建 Agent
   const agent = createDocumentAgent(engine, {
@@ -530,7 +543,7 @@ export async function* streamProcessFile(
   filePath: string,
   options: ProcessOptions = {}
 ): AsyncGenerator<{
-  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine';
+  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine' | 'system_prompt';
   content: unknown;
 }> {
   // 读取文件内容
