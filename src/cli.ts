@@ -149,7 +149,7 @@ async function outputSplitFiles(
   await mkdir(outputDir, { recursive: true });
   
   // 根据文件数量决定序列号位数
-  const padLength = instructions.length < 10 ? 1 : instructions.length < 100 ? 2 : 3;
+  const padLength = String(instructions.length - 1).length;
   const formatSeq = (i: number) => String(i).padStart(padLength, '0');
   
   // 输出元数据文件
