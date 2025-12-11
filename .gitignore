@@ -178,3 +178,4 @@ input/
 dist
 output/
 examples/
+tmp/

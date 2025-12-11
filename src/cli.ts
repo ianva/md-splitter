@@ -4,7 +4,7 @@
  * 用于将 Markdown 文档拆分到指定目录
  */
 
-import { mkdir, writeFile } from 'fs/promises';
+import { mkdir, writeFile, appendFile } from 'fs/promises';
 import { join, resolve, basename } from 'path';
 import { parseArgs } from 'util';
 import { streamProcessFile } from './agent/document-agent';
@@ -33,7 +33,8 @@ mdsp - ShadowDoc Markdown 文档拆分工具
   -p, --split-part      将 Part 单独拆分为文件 (默认: 不拆分，仅在章节命名中体现)
   -m, --model <name>    OpenAI 模型名称 (默认: 环境变量 OPENAI_MODEL)
   -q, --quiet           静默模式，只输出错误信息
-  -l, --log             调试模式，输出完整的 LLM 交互日志
+  -l, --log             调试模式，输出 LLM 交互日志 (结果截断)
+  --full-log             调试模式，输出完整的 LLM 交互日志 (不截断)
   -v, --version         显示版本号
   -h, --help            显示帮助信息
 
@@ -56,9 +57,29 @@ interface CliOptions {
   model: string;
   quiet: boolean;
   logMode: boolean;
+  fullLog: boolean;
   tocRange?: [number, number];
   frontMatterLevel: 0 | 1 | 2;
   splitPart: boolean;
+}
+
+type FileLogger = (section: string, payload: unknown) => Promise<void>;
+
+function sanitizeFilename(filename: string) {
+  return filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function createFileLogger(filePath: string): FileLogger {
+  return async (section: string, payload: unknown) => {
+    const text = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+    const entry = [
+      `### ${section} @ ${new Date().toISOString()}`,
+      text,
+      ''.padEnd(60, '-'),
+      '',
+    ].join('\n');
+    await appendFile(filePath, entry, 'utf-8');
+  };
 }
 
 function parseCliArgs(): CliOptions | null {
@@ -73,6 +94,7 @@ function parseCliArgs(): CliOptions | null {
         model: { type: 'string', short: 'm', default: process.env.OPENAI_MODEL || 'gemini-2.5-flash' },
         quiet: { type: 'boolean', short: 'q', default: false },
         log: { type: 'boolean', short: 'l', default: false },
+        'full-log': { type: 'boolean', default: false },
         version: { type: 'boolean', short: 'v', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -124,7 +146,8 @@ function parseCliArgs(): CliOptions | null {
       tocRange,
       frontMatterLevel: frontLevel as 0 | 1 | 2,
       splitPart: values['split-part'] as boolean,
-      logMode: values.log as boolean,
+      logMode: values.log as boolean || values['full-log'] as boolean,
+      fullLog: values['full-log'] as boolean,
     };
   } catch (error) {
     console.error('参数解析错误:', (error as Error).message);
@@ -193,9 +216,10 @@ async function main() {
     process.exit(0);
   }
 
-  const { input, output, model, quiet, tocRange, frontMatterLevel, splitPart, logMode } = options;
+  const { input, output, model, quiet, tocRange, frontMatterLevel, splitPart, logMode, fullLog } = options;
   const inputPath = resolve(input);
   const outputDir = resolve(output);
+  let fileLogger: FileLogger | null = null;
 
   // 检查 API Key
   if (!process.env.OPENAI_API_KEY) {
@@ -214,11 +238,23 @@ async function main() {
   if (logMode) {
     log(quiet, `🔍 调试模式: 开启`);
   }
+  if (fullLog) {
+    const tmpDir = resolve('./tmp');
+    await mkdir(tmpDir, { recursive: true });
+    const logFilePath = join(
+      tmpDir,
+      `${sanitizeFilename(basename(inputPath, '.md'))}_${Date.now()}.log`
+    );
+    await writeFile(logFilePath, '', 'utf-8');
+    fileLogger = createFileLogger(logFilePath);
+    log(quiet, `🗂️ 完整日志输出: ${logFilePath}`);
+  }
   log(quiet, '');
 
   const collectedInstructions: SplitInstruction[] = [];
   let collectedMetadata: Partial<ProcessedBookArtifact['metadata']> = {};
   let engine: ShadowDocEngine | null = null;
+  let pendingInstructionsFromTool = false;
 
   const userPrompt = '请分析这个文档的结构，识别书名、作者，并为每个章节创建拆分指令。';
   
@@ -227,6 +263,9 @@ async function main() {
     console.log('─'.repeat(60));
     console.log(userPrompt);
     console.log('─'.repeat(60));
+  }
+  if (fileLogger) {
+    await fileLogger('USER_PROMPT', userPrompt);
   }
 
   try {
@@ -251,15 +290,60 @@ async function main() {
             console.log(prompt);
             console.log('═'.repeat(60));
           }
+          if (fileLogger) {
+    const prompt = event.content as string;
+    await fileLogger('SYSTEM_PROMPT', prompt);
+  }
           break;
         }
         case 'message': {
           if (logMode) {
-            const content = event.content as string;
+            const msg = event.content as {
+              type: string;
+              id?: string;
+              content: unknown;
+              tool_calls?: Array<{ id?: string; name: string; args: unknown }>;
+              response_metadata?: unknown;
+              usage_metadata?: unknown;
+              additional_kwargs?: unknown;
+              input_messages?: Array<{
+                type: string;
+                id?: string;
+                content: unknown;
+                additional_kwargs?: unknown;
+              }>;
+            };
+            
+            if (msg.input_messages?.length) {
+              console.log('\n📨 [LLM 输入]');
+              console.log('═'.repeat(60));
+              const inputStr = JSON.stringify(msg.input_messages, null, 2);
+              if (fullLog || inputStr.length <= 2000) {
+                console.log(inputStr);
+              } else {
+                console.log(inputStr.slice(0, 2000));
+                console.log('... (输入已截断，使用 --full-log 查看完整内容)');
+              }
+              console.log('═'.repeat(60));
+            }
+            
+            const jsonStr = JSON.stringify(msg, null, 2);
             console.log('\n📤 [LLM 响应]');
             console.log('─'.repeat(60));
-            console.log(content);
+            if (fullLog || jsonStr.length <= 2000) {
+              console.log(jsonStr);
+            } else {
+              console.log(jsonStr.slice(0, 2000));
+              console.log('... (结果已截断，使用 --full-log 查看完整内容)');
+            }
             console.log('─'.repeat(60));
+          }
+          if (fileLogger) {
+            const msg = event.content as Record<string, unknown>;
+            if (msg.input_messages) {
+              await fileLogger('LLM_INPUT', msg.input_messages);
+            }
+            await fileLogger('LLM_RESPONSE', msg);
           }
           break;
         }
@@ -273,36 +357,21 @@ async function main() {
             console.log(JSON.stringify(call.args, null, 2));
             console.log('─'.repeat(60));
           }
+          if (fileLogger) {
+            await fileLogger(`TOOL_CALL:${call.name}`, call.args);
+          }
           
           if (call.name === 'create_split_instructions') {
+            // LLM 输出字段: id, pos([起始行,结束行]), type
+            // 工具内部会推导 title, chapterLevel 和 breadcrumb，从 tool_result 获取完整数据
             const args = call.args as {
               instructions: Array<{
                 id: string;
-                startLine: number;
-                endLine: number;
-                chapterTitle: string;
-                chapterLevel: number;
-                breadcrumb?: string[];
-                removeNoise?: boolean;
+                pos: number[];
+                type: string;
               }>;
             };
-            for (const inst of args.instructions) {
-              collectedInstructions.push({
-                id: inst.id,
-                startLine: inst.startLine,
-                endLine: inst.endLine,
-                context: {
-                  bookTitle: collectedMetadata.title || '',
-                  chapterTitle: inst.chapterTitle,
-                  chapterLevel: inst.chapterLevel,
-                  breadcrumb: inst.breadcrumb || [],
-                },
-                cleaningRules: {
-                  removeNoiseLines: inst.removeNoise ?? true,
-                  fixBrokenTables: false,
-                },
-              });
-            }
+            pendingInstructionsFromTool = true;
             log(quiet, `   📝 ${args.instructions.length} 个拆分指令`);
           }
           
@@ -314,16 +383,37 @@ async function main() {
           break;
         }
         case 'tool_result': {
+          const result = event.content as string;
+          const parsed = JSON.parse(result);
+          
           if (logMode) {
-            const result = event.content as string;
             console.log('\n📋 [工具结果]');
             console.log('─'.repeat(60));
-            const parsed = JSON.parse(result);
-            console.log(JSON.stringify(parsed, null, 2).slice(0, 2000));
-            if (JSON.stringify(parsed).length > 2000) {
-              console.log('... (结果已截断)');
+            const jsonStr = JSON.stringify(parsed, null, 2);
+            if (fullLog || jsonStr.length <= 2000) {
+              console.log(jsonStr);
+            } else {
+              console.log(jsonStr.slice(0, 2000));
+              console.log('... (结果已截断，使用 --full-log 查看完整内容)');
             }
             console.log('─'.repeat(60));
+          }
+          if (fileLogger) {
+            await fileLogger('TOOL_RESULT', parsed);
+          }
+          
+          // 从 tool_result 中提取完整的拆分指令
+          if (pendingInstructionsFromTool && parsed.status === 'instructions_created') {
+            for (const inst of parsed.instructions as SplitInstruction[]) {
+              collectedInstructions.push({
+                ...inst,
+                context: {
+                  ...inst.context,
+                  bookTitle: collectedMetadata.title || '',
+                },
+              });
+            }
+            pendingInstructionsFromTool = false;
           }
           break;
         }
@@ -347,7 +437,17 @@ async function main() {
       process.exit(1);
     }
   } catch (error) {
-    console.error('❌ 处理失败:', (error as Error).message);
+    const err = error as Error;
+    console.error('❌ 处理失败:', err.message);
+    if (logMode) {
+      console.error('\n🔴 [错误详情]');
+      console.error('═'.repeat(60));
+      console.error(err.stack || err);
+      if ('cause' in err && err.cause) {
+        console.error('\n原因:', err.cause);
+      }
+      console.error('═'.repeat(60));
+    }
     process.exit(1);
   }
 }

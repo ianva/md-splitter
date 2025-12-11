@@ -6,7 +6,7 @@
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import { ShadowDocEngine } from '../engine/shadow-doc-engine';
-import { LineType } from '../types';
+import { LineType, SplitInstruction, ChapterType } from '../types';
 
 /**
  * 创建 ShadowDoc 工具集
@@ -177,19 +177,96 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
   /**
    * 工具 6: 批量创建拆分指令
    */
+  // 从起始行推导章节层级和标题
+  const inferFromStartLine = async (startLine: number): Promise<{ level: number; title: string }> => {
+    const skeleton = await engine.getDocumentSkeleton();
+    const node = skeleton.structure.find(n => n.index === startLine);
+    if (node) {
+      let title = node.preview;
+      if (title.endsWith('...')) {
+        // 如果被截断，从原始内容获取完整标题
+        const rawLine = engine.getRawContent([startLine]);
+        title = rawLine.replace(/^#+\s*/, '').trim();
+      } else {
+        // 去掉 Markdown 标题前缀 (# ## ### 等)
+        title = title.replace(/^#+\s*/, '').trim();
+      }
+      return { level: node.indentLevel, title };
+    }
+    // 非标题行，尝试从原始内容提取
+    const rawLine = engine.getRawContent([startLine]);
+    const headerMatch = rawLine.match(/^(#+)\s*(.+)/);
+    if (headerMatch) {
+      return { level: headerMatch[1].length, title: headerMatch[2].trim() };
+    }
+    // 默认返回原始行内容作为标题
+    return { level: 2, title: rawLine.trim() || 'Untitled' };
+  };
+
+  // 构建面包屑导航
+  const buildBreadcrumbs = (instructions: Array<{ id: string; title: string; level: number }>): Map<string, string[]> => {
+    const breadcrumbMap = new Map<string, string[]>();
+    const stack: Array<{ level: number; title: string }> = [];
+    
+    for (const inst of instructions) {
+      // 弹出层级 >= 当前层级的项
+      while (stack.length > 0 && stack[stack.length - 1].level >= inst.level) {
+        stack.pop();
+      }
+      // 构建面包屑
+      const breadcrumb = [...stack.map(s => s.title), inst.title];
+      breadcrumbMap.set(inst.id, breadcrumb);
+      // 压入当前项
+      stack.push({ level: inst.level, title: inst.title });
+    }
+    
+    return breadcrumbMap;
+  };
+
+  // ChapterType 枚举值
+  const chapterTypes = [
+    'cover', 'title-page', 'copyright-page', 'colophon',
+    'dedication', 'epigraph', 'foreword', 'preface', 'introduction', 'preamble', 'acknowledgements',
+    'part', 'chapter', 'text',
+    'afterword', 'epilogue', 'conclusion',
+    'appendix', 'notes', 'glossary', 'bibliography', 'index',
+    'toc', 'loi', 'lot',
+    'front-matter', 'title-matter', 'prelims',
+    'other'
+  ] as const;
+
   const createSplitInstructions = tool(
-    async ({ instructions }) => {
-      const results = instructions.map(inst => ({
+    async (input: {
+      instructions: Array<{
+        id: string;
+        pos: number[];  // [起始行, 结束行]
+        type: ChapterType;
+      }>;
+    }) => {
+      // 从起始行推导层级和标题
+      const withInferred = await Promise.all(
+        input.instructions.map(async (inst) => {
+          const { level, title } = await inferFromStartLine(inst.pos[0]);
+          return { ...inst, level, title };
+        })
+      );
+      
+      // 构建面包屑
+      const breadcrumbMap = buildBreadcrumbs(withInferred);
+      
+      const results: SplitInstruction[] = withInferred.map((inst) => ({
         id: inst.id,
-        startLine: inst.startLine,
-        endLine: inst.endLine,
+        chapterType: inst.type,
+        startLine: inst.pos[0],
+        endLine: inst.pos[1],
         context: {
-          chapterTitle: inst.chapterTitle,
-          chapterLevel: inst.chapterLevel,
-          breadcrumb: inst.breadcrumb || [],
+          bookTitle: '',  // 由 CLI 层填充
+          chapterTitle: inst.title,
+          chapterLevel: inst.level,
+          breadcrumb: breadcrumbMap.get(inst.id) || [],
         },
         cleaningRules: {
-          removeNoiseLines: inst.removeNoise ?? true,
+          removeNoiseLines: true,
           fixBrokenTables: false,
         },
       }));
@@ -202,17 +279,12 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
     },
     {
       name: 'create_split_instructions',
-      description: `批量创建拆分指令，一次性定义所有章节的切分方案。
-请在分析完文档结构后，一次性提交所有拆分指令。`,
+      description: `批量创建拆分指令。字段: id(语义ID), pos([起始行,结束行]), type(章节类型)。标题从起始行自动提取。`,
       schema: z.object({
         instructions: z.array(z.object({
-          id: z.string().describe('切片的语义ID，如 "chapter_01"'),
-          startLine: z.number().describe('起始行号（包含）'),
-          endLine: z.number().describe('结束行号（包含）'),
-          chapterTitle: z.string().describe('章节标题'),
-          chapterLevel: z.number().describe('章节层级 (1-6)'),
-          breadcrumb: z.array(z.string()).nullable().optional().describe('面包屑导航路径'),
-          removeNoise: z.boolean().nullable().optional().describe('是否移除噪声行'),
+          id: z.string().describe('语义ID'),
+          pos: z.array(z.number()).length(2).describe('[起始行,结束行]'),
+          type: z.enum(chapterTypes).describe('章节类型: chapter/part/foreword/introduction/toc/appendix等'),
         })).describe('拆分指令数组'),
       }),
     }

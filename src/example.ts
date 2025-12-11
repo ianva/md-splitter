@@ -10,7 +10,7 @@ import { processDocument, streamProcessDocument, streamProcessFile } from './age
 import { SplitInstruction, ProcessedBookArtifact } from './types';
 
 // 默认示例文件路径
-const DEFAULT_INPUT_FILE = 'examples/full.md';
+const DEFAULT_INPUT_FILE = 'examples/1.md';
 
 // 从命令行参数或默认路径获取输入文件
 const inputFile = process.argv[2] || DEFAULT_INPUT_FILE;

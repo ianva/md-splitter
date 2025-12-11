@@ -8,6 +8,7 @@ import { ChatOpenAI } from '@langchain/openai';
 import { HumanMessage, AIMessage, BaseMessage, SystemMessage } from '@langchain/core/messages';
 import { StateGraph, END, START, Annotation } from '@langchain/langgraph';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
+import { ToolMessage } from '@langchain/core/messages/tool';
 import { ShadowDocEngine } from '../engine/shadow-doc-engine';
 import { createShadowDocTools } from '../tools/shadow-doc-tools';
 import { SplitInstruction, ProcessedBookArtifact } from '../types';
@@ -30,6 +31,28 @@ export interface ProcessOptions {
   splitPart?: boolean;
 }
 
+function serializeMessageForLog(msg: BaseMessage) {
+  return {
+    type: msg.getType?.() ?? 'unknown',
+    id: (msg as any).id,
+    content: msg.content,
+    additional_kwargs: msg.additional_kwargs,
+  };
+}
+
+function serializeLlmMessage(msg: AIMessage) {
+  return {
+    type: msg.getType?.() ?? 'ai',
+    id: (msg as any).id,
+    content: msg.content,
+    tool_calls: msg.tool_calls,
+    response_metadata: msg.response_metadata,
+    usage_metadata: msg.usage_metadata,
+    additional_kwargs: msg.additional_kwargs,
+    input_messages: (msg.additional_kwargs?.shadowdoc_input_messages as unknown[]) ?? undefined,
+  };
+}
+
 /**
  * Agent 状态定义
  */
@@ -37,6 +60,10 @@ const AgentStateAnnotation = Annotation.Root({
   messages: Annotation<BaseMessage[]>({
     reducer: (x, y) => x.concat(y),
     default: () => [],
+  }),
+  terminalTriggered: Annotation<boolean>({
+    reducer: (_, y) => y,
+    default: () => false,
   }),
   extractedMetadata: Annotation<Partial<ProcessedBookArtifact['metadata']>>({
     reducer: (_, y) => y,
@@ -247,9 +274,21 @@ export function createDocumentAgent(
       : messages;
     
     const response = await llmWithTools.invoke(allMessages);
+    const hasTerminalCall =
+      response instanceof AIMessage &&
+      response.tool_calls?.some(call => call.name === 'create_split_instructions');
+    
+    if (response instanceof AIMessage) {
+      const serializedInputs = allMessages.map(serializeMessageForLog);
+      response.additional_kwargs = {
+        ...response.additional_kwargs,
+        shadowdoc_input_messages: serializedInputs,
+      };
+    }
     
     return {
       messages: [response],
+      terminalTriggered: hasTerminalCall || state.terminalTriggered,
     };
   }
 
@@ -270,18 +309,28 @@ export function createDocumentAgent(
   /**
    * 路由函数：工具执行后决定下一步
    */
-  function shouldContinueAfterTools(state: AgentState): 'agent' | 'end' {
-    // 检查是否刚执行了 create_split_instructions（终结性工具）
-    const hasCreatedSplits = state.messages.some(
-      msg => msg instanceof AIMessage && 
-             msg.tool_calls?.some(call => call.name === 'create_split_instructions')
-    );
+function shouldContinueAfterTools(state: AgentState): 'agent' | 'end' {
+    // 检查消息历史中是否有终结性工具调用
+    for (const msg of state.messages) {
+      if (msg instanceof AIMessage && msg.tool_calls?.length) {
+        const hasTerminal = msg.tool_calls.some(
+          call => call.name === 'create_split_instructions'
+        );
+        if (hasTerminal) {
+          // 终结性工具已执行，直接结束
+          console.log('[DEBUG] shouldContinueAfterTools: found terminal tool, returning end');
+          return 'end';
+        }
+      }
+    }
     
-    // 如果已经创建了拆分指令，直接结束，不再回到 agent
-    if (hasCreatedSplits) {
+    // 也检查 terminalTriggered 标记
+    if (state.terminalTriggered) {
+      console.log('[DEBUG] shouldContinueAfterTools: terminalTriggered=true, returning end');
       return 'end';
     }
     
+    console.log('[DEBUG] shouldContinueAfterTools: returning agent, messages count:', state.messages.length);
     return 'agent';
   }
 
@@ -441,7 +490,13 @@ export async function* streamProcessDocument(
   markdownContent: string,
   options: ProcessOptions = {}
 ): AsyncGenerator<{
-  type: 'message' | 'tool_call' | 'tool_result' | 'complete' | 'engine' | 'system_prompt';
+  type:
+    | 'message'
+    | 'tool_call'
+    | 'tool_result'
+    | 'complete'
+    | 'engine'
+    | 'system_prompt';
   content: unknown;
 }> {
   const docId = options.docId || `doc_${Date.now()}`;
@@ -502,6 +557,12 @@ export async function* streamProcessDocument(
       const agentMessages = chunk.agent.messages;
       for (const msg of agentMessages) {
         if (msg instanceof AIMessage) {
+          const serialized = serializeLlmMessage(msg);
+          yield {
+            type: 'message',
+            content: serialized,
+          };
+
           if (msg.tool_calls?.length) {
             for (const call of msg.tool_calls) {
               yield {
@@ -509,11 +570,6 @@ export async function* streamProcessDocument(
                 content: { name: call.name, args: call.args },
               };
             }
-          } else if (msg.content) {
-            yield {
-              type: 'message',
-              content: msg.content,
-            };
           }
         }
       }
@@ -522,6 +578,13 @@ export async function* streamProcessDocument(
     if ('tools' in chunk) {
       const toolMessages = chunk.tools.messages;
       for (const msg of toolMessages) {
+        if (msg instanceof ToolMessage) {
+          yield {
+            type: 'tool_result',
+            content: msg.content,
+          };
+          continue;
+        }
         yield {
           type: 'tool_result',
           content: msg.content,
