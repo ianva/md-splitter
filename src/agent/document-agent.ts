@@ -318,7 +318,6 @@ function shouldContinueAfterTools(state: AgentState): 'agent' | 'end' {
         );
         if (hasTerminal) {
           // 终结性工具已执行，直接结束
-          console.log('[DEBUG] shouldContinueAfterTools: found terminal tool, returning end');
           return 'end';
         }
       }
@@ -326,11 +325,9 @@ function shouldContinueAfterTools(state: AgentState): 'agent' | 'end' {
     
     // 也检查 terminalTriggered 标记
     if (state.terminalTriggered) {
-      console.log('[DEBUG] shouldContinueAfterTools: terminalTriggered=true, returning end');
       return 'end';
     }
-    
-    console.log('[DEBUG] shouldContinueAfterTools: returning agent, messages count:', state.messages.length);
+  
     return 'agent';
   }
 

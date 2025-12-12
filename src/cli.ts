@@ -362,13 +362,17 @@ async function main() {
           }
           
           if (call.name === 'create_split_instructions') {
-            // LLM 输出字段: id, pos([起始行,结束行]), type
-            // 工具内部会推导 title, chapterLevel 和 breadcrumb，从 tool_result 获取完整数据
+            // LLM 输出字段: id, startLine, endLine, chapterTitle, chapterLevel, breadcrumb?, removeNoise?
+            // 从 tool_result 获取工具最终映射后的 SplitInstruction 列表
             const args = call.args as {
               instructions: Array<{
                 id: string;
-                pos: number[];
-                type: string;
+                startLine: number;
+                endLine: number;
+                chapterTitle: string;
+                chapterLevel: number;
+                breadcrumb?: string[] | null;
+                removeNoise?: boolean | null;
               }>;
             };
             pendingInstructionsFromTool = true;

@@ -6,7 +6,7 @@
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import { ShadowDocEngine } from '../engine/shadow-doc-engine';
-import { LineType, SplitInstruction, ChapterType } from '../types';
+import { LineType, SplitInstruction } from '../types';
 
 /**
  * 创建 ShadowDoc 工具集
@@ -223,50 +223,65 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
     return breadcrumbMap;
   };
 
-  // ChapterType 枚举值
-  const chapterTypes = [
-    'cover', 'title-page', 'copyright-page', 'colophon',
-    'dedication', 'epigraph', 'foreword', 'preface', 'introduction', 'preamble', 'acknowledgements',
-    'part', 'chapter', 'text',
-    'afterword', 'epilogue', 'conclusion',
-    'appendix', 'notes', 'glossary', 'bibliography', 'index',
-    'toc', 'loi', 'lot',
-    'front-matter', 'title-matter', 'prelims',
-    'other'
-  ] as const;
-
   const createSplitInstructions = tool(
     async (input: {
       instructions: Array<{
         id: string;
-        pos: number[];  // [起始行, 结束行]
-        type: ChapterType;
+        startLine: number;
+        endLine: number;
+        chapterTitle: string;
+        chapterLevel: number;
+        breadcrumb?: string[] | null;
+        removeNoise?: boolean | null;
       }>;
     }) => {
-      // 从起始行推导层级和标题
-      const withInferred = await Promise.all(
+      const cleaned = await Promise.all(
         input.instructions.map(async (inst) => {
-          const { level, title } = await inferFromStartLine(inst.pos[0]);
-          return { ...inst, level, title };
+          const safeStart = Math.max(0, Math.floor(inst.startLine));
+          const safeEnd = Math.max(safeStart, Math.floor(inst.endLine));
+
+          let title = (inst.chapterTitle ?? '').toString();
+          // 兼容用户误传入带 # 的标题
+          title = title.replace(/^#+\s*/, '').trim();
+          // 去掉结尾冒号（英文/中文）
+          title = title.replace(/[：:]\s*$/, '').trim();
+
+          let level = Math.floor(inst.chapterLevel);
+
+          // 兜底：如果 LLM 输出异常，尝试从起始行推导
+          if (!title || !Number.isFinite(level) || level <= 0) {
+            const inferred = await inferFromStartLine(safeStart);
+            if (!title) title = inferred.title;
+            if (!Number.isFinite(level) || level <= 0) level = inferred.level;
+          }
+
+          return {
+            ...inst,
+            startLine: safeStart,
+            endLine: safeEnd,
+            chapterTitle: title,
+            chapterLevel: level,
+          };
         })
       );
-      
-      // 构建面包屑
-      const breadcrumbMap = buildBreadcrumbs(withInferred);
-      
-      const results: SplitInstruction[] = withInferred.map((inst) => ({
+
+      // 构建面包屑（仅对未提供 breadcrumb 的项兜底生成）
+      const fallbackBreadcrumbMap = buildBreadcrumbs(
+        cleaned.map(i => ({ id: i.id, title: i.chapterTitle, level: i.chapterLevel }))
+      );
+
+      const results: SplitInstruction[] = cleaned.map((inst) => ({
         id: inst.id,
-        chapterType: inst.type,
-        startLine: inst.pos[0],
-        endLine: inst.pos[1],
+        startLine: inst.startLine,
+        endLine: inst.endLine,
         context: {
-          bookTitle: '',  // 由 CLI 层填充
-          chapterTitle: inst.title,
-          chapterLevel: inst.level,
-          breadcrumb: breadcrumbMap.get(inst.id) || [],
+          bookTitle: '',
+          chapterTitle: inst.chapterTitle,
+          chapterLevel: inst.chapterLevel,
+          breadcrumb: inst.breadcrumb ?? fallbackBreadcrumbMap.get(inst.id) ?? [],
         },
         cleaningRules: {
-          removeNoiseLines: true,
+          removeNoiseLines: inst.removeNoise ?? true,
           fixBrokenTables: false,
         },
       }));
@@ -279,12 +294,16 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
     },
     {
       name: 'create_split_instructions',
-      description: `批量创建拆分指令。字段: id(语义ID), pos([起始行,结束行]), type(章节类型)。标题从起始行自动提取。`,
+      description: `批量创建拆分指令，一次性定义所有章节的切分方案。`,
       schema: z.object({
         instructions: z.array(z.object({
-          id: z.string().describe('语义ID'),
-          pos: z.array(z.number()).length(2).describe('[起始行,结束行]'),
-          type: z.enum(chapterTypes).describe('章节类型: chapter/part/foreword/introduction/toc/appendix等'),
+          id: z.string().describe('切片的语义ID，如 "chapter_01"'),
+          startLine: z.number().describe('起始行号（包含）'),
+          endLine: z.number().describe('结束行号（包含）'),
+          chapterTitle: z.string().describe('章节标题'),
+          chapterLevel: z.number().describe('章节层级 (1-6)'),
+          breadcrumb: z.array(z.string()).nullable().optional().describe('面包屑导航路径'),
+          removeNoise: z.boolean().nullable().optional().describe('是否移除噪声行'),
         })).describe('拆分指令数组'),
       }),
     }
