@@ -114,9 +114,9 @@ function parseCliArgs(): CliOptions | null {
     // 确定输出目录：-o 优先，否则用第二个位置参数，最后默认 ./output
     let output = './output';
     if (values.output) {
-      output = values.output as string;
+      output = (values.output as string).trim();
     } else if (positionals.length > 1) {
-      output = positionals[1];
+      output = String(positionals[1]).trim();
     }
 
     // 解析 TOC 行号范围
@@ -139,7 +139,7 @@ function parseCliArgs(): CliOptions | null {
     }
 
     return {
-      input: positionals[0],
+      input: String(positionals[0]).trim(),
       output,
       model: values.model as string,
       quiet: values.quiet as boolean,

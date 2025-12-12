@@ -20,9 +20,13 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
   const getDocumentSkeleton = tool(
     async () => {
       const result = await engine.getDocumentSkeleton();
+
+      const maxHeaders = 200;
+      const truncated = result.structure.length > maxHeaders;
+      const structureSlice = truncated ? result.structure.slice(0, maxHeaders) : result.structure;
       
       // 格式化输出，便于 LLM 理解
-      const structureText = result.structure
+      const structureText = structureSlice
         .map(node => {
           const indent = '  '.repeat(node.indentLevel - 1);
           return `${indent}[L${node.index}] H${node.indentLevel}: ${node.preview}`;
@@ -32,8 +36,9 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
       return JSON.stringify({
         summary: `文档共 ${result.totalLines} 行，预估 ${result.estimatedTotalTokens} tokens`,
         headerCount: result.structure.length,
+        returnedHeaderCount: structureSlice.length,
+        truncated,
         structure: structureText,
-        rawStructure: result.structure,
       }, null, 2);
     },
     {
@@ -52,8 +57,12 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
   const scanShadowWindow = tool(
     async ({ centerLine, windowSize }) => {
       const result = await engine.scanShadowWindow(centerLine, windowSize ?? 10);
+
+      const maxLines = 120;
+      const truncated = result.lines.length > maxLines;
+      const lineSlice = truncated ? result.lines.slice(0, maxLines) : result.lines;
       
-      const linesText = result.lines
+      const linesText = lineSlice
         .map(node => {
           const typeTag = `[${node.type}]`.padEnd(12);
           return `L${node.index.toString().padStart(5)}: ${typeTag} ${node.preview}`;
@@ -63,8 +72,9 @@ export function createShadowDocTools(engine: ShadowDocEngine) {
       return JSON.stringify({
         range: `行 ${result.startLine} - ${result.endLine}`,
         lineCount: result.lines.length,
+        returnedLineCount: lineSlice.length,
+        truncated,
         content: linesText,
-        rawLines: result.lines,
       }, null, 2);
     },
     {

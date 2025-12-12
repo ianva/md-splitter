@@ -5,7 +5,7 @@
 
 import { readFile } from 'fs/promises';
 import { ChatOpenAI } from '@langchain/openai';
-import { HumanMessage, AIMessage, BaseMessage, SystemMessage } from '@langchain/core/messages';
+import { HumanMessage, AIMessage, BaseMessage, SystemMessage, trimMessages } from '@langchain/core/messages';
 import { StateGraph, END, START, Annotation } from '@langchain/langgraph';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ToolMessage } from '@langchain/core/messages/tool';
@@ -81,6 +81,119 @@ const AgentStateAnnotation = Annotation.Root({
 
 type AgentState = typeof AgentStateAnnotation.State;
 
+function approximateTokenCount(messages: BaseMessage[]) {
+  let total = 0;
+  for (const msg of messages) {
+    const content = msg.content;
+    if (typeof content === 'string') {
+      total += Math.ceil(content.length / 4);
+    } else if (Array.isArray(content)) {
+      total += 200;
+    } else if (content == null) {
+      total += 0;
+    } else {
+      total += 200;
+    }
+  }
+  return total;
+}
+
+function sanitizeToolCallingMessages(messages: BaseMessage[]): BaseMessage[] {
+  const result: BaseMessage[] = [];
+
+  let pendingToolCallStartIndex: number | null = null;
+  let pendingToolCallIds: Set<string> | null = null;
+
+  const getToolCallId = (msg: ToolMessage): string | undefined => {
+    return (
+      (msg as unknown as { tool_call_id?: string }).tool_call_id ||
+      (msg as unknown as { toolCallId?: string }).toolCallId ||
+      ((msg.additional_kwargs as { tool_call_id?: string } | undefined)?.tool_call_id)
+    );
+  };
+
+  const dropPendingToolCallBlockIfIncomplete = () => {
+    if (pendingToolCallStartIndex == null || pendingToolCallIds == null) return;
+    if (pendingToolCallIds.size === 0) {
+      pendingToolCallStartIndex = null;
+      pendingToolCallIds = null;
+      return;
+    }
+    // Tool call 交互不完整（tool message 被裁剪掉了），删除该 AI(tool_calls) 以及其后已保留的 tool messages
+    result.splice(pendingToolCallStartIndex);
+    pendingToolCallStartIndex = null;
+    pendingToolCallIds = null;
+  };
+
+  for (const msg of messages) {
+    if (msg instanceof AIMessage && msg.tool_calls?.length) {
+      // 如果上一个 tool-call block 未完整闭合，先丢弃它，避免无效序列
+      dropPendingToolCallBlockIfIncomplete();
+
+      pendingToolCallStartIndex = result.length;
+      pendingToolCallIds = new Set(
+        msg.tool_calls
+          .map(tc => (tc as unknown as { id?: string }).id)
+          .filter((id): id is string => Boolean(id))
+      );
+      result.push(msg);
+      continue;
+    }
+
+    if (msg instanceof ToolMessage) {
+      const toolCallId = getToolCallId(msg);
+      if (pendingToolCallIds && toolCallId && pendingToolCallIds.has(toolCallId)) {
+        result.push(msg);
+        pendingToolCallIds.delete(toolCallId);
+        if (pendingToolCallIds.size === 0) {
+          pendingToolCallStartIndex = null;
+          pendingToolCallIds = null;
+        }
+      }
+      // orphan tool message: drop
+      continue;
+    }
+
+    // tool-call block 中间出现了非 tool message，说明 tool messages 被裁剪掉了
+    dropPendingToolCallBlockIfIncomplete();
+    result.push(msg);
+  }
+
+  // 结束时若仍有未满足的 tool_call_id，则删除该 block
+  dropPendingToolCallBlockIfIncomplete();
+  return result;
+}
+
+function stripToolCallExtras(msg: AIMessage): AIMessage {
+  // LangChain 的 tool_calls 通常只需要 id/name/args。某些兼容接口（如 Gemini）会在 tool_calls 上附带
+  // 体积巨大的 extra_content（例如 thought_signature），不仅会污染 full-log，也可能造成后续序列膨胀。
+  if (msg.tool_calls?.length) {
+    msg.tool_calls = msg.tool_calls.map(tc => ({
+      id: (tc as unknown as { id?: string }).id,
+      name: tc.name,
+      args: tc.args,
+    }));
+  }
+
+  const ak = msg.additional_kwargs as
+    | { tool_calls?: Array<Record<string, unknown>>; [k: string]: unknown }
+    | undefined;
+  if (ak?.tool_calls?.length) {
+    ak.tool_calls = ak.tool_calls.map(call => {
+      const id = (call as { id?: unknown }).id;
+      const type = (call as { type?: unknown }).type;
+      const fn = (call as { function?: unknown }).function;
+      return {
+        id,
+        type,
+        function: fn,
+      };
+    });
+  }
+
+  return msg;
+}
+
 /**
  * 生成系统提示词
  */
@@ -111,6 +224,14 @@ function generateSystemPrompt(
 - **低成本优先**：优先使用 get_document_skeleton 和 scan_shadow_window
 - **按需深入**：只有确实需要时才使用 inspect_raw_content
 - **定位**：使用 search_pattern 快速找到特定目标内容
+
+## 关键输出约束：
+
+- 当你准备输出“元数据”和“拆分计划”时，**不要**用自然语言长段落列出结果。
+- 你必须通过工具来输出结果：
+  - 使用 record_metadata 记录书名、作者等元数据
+  - 使用 create_split_instructions 一次性批量创建所有拆分指令
+- 如果你的回答可能很长，请优先调用工具输出结构化结果，避免因为输出长度限制而被截断。
 
 `;
 
@@ -233,6 +354,7 @@ export function createDocumentAgent(
     temperature?: number;
     apiKey?: string;
     baseURL?: string;
+    maxOutputTokens?: number;
     frontMatterLevel?: 0 | 1 | 2;
     tocInfo?: { range: [number, number]; content: string };
     splitPart?: boolean;
@@ -247,9 +369,11 @@ export function createDocumentAgent(
   
   // 创建 LLM
   const llm = new ChatOpenAI({
-    modelName: options.modelName || process.env.OPENAI_API_KEY,
+    modelName: options.modelName || process.env.OPENAI_MODEL,
     temperature: options.temperature ?? 0,
     openAIApiKey: options.apiKey || process.env.OPENAI_API_KEY,
+    // 对兼容接口（尤其 Gemini thinking/reasoning）做硬上限，避免 completionTokens 爆炸
+    maxTokens: options.maxOutputTokens ?? 8192,
     configuration: { baseURL: options.baseURL || process.env.OPENAI_BASE_URL }
   });
 
@@ -272,14 +396,27 @@ export function createDocumentAgent(
     const allMessages = messages.length === 0 || !(messages[0] instanceof SystemMessage)
       ? [new SystemMessage(systemPrompt), ...messages]
       : messages;
+
+    const systemMsg = allMessages[0] instanceof SystemMessage ? allMessages[0] : undefined;
+    const toTrim = systemMsg ? allMessages.slice(1) : allMessages;
+    const trimmed = await trimMessages(toTrim, {
+      strategy: 'last',
+      maxTokens: 9000,
+      startOn: 'human',
+      endOn: ['human', 'tool'],
+      tokenCounter: approximateTokenCount,
+    });
+    const sanitized = sanitizeToolCallingMessages(trimmed);
+    const llmInputMessages = systemMsg ? [systemMsg, ...sanitized] : sanitized;
     
-    const response = await llmWithTools.invoke(allMessages);
+    const response = await llmWithTools.invoke(llmInputMessages);
     const hasTerminalCall =
       response instanceof AIMessage &&
       response.tool_calls?.some(call => call.name === 'create_split_instructions');
     
     if (response instanceof AIMessage) {
-      const serializedInputs = allMessages.map(serializeMessageForLog);
+      stripToolCallExtras(response);
+      const serializedInputs = llmInputMessages.map(serializeMessageForLog);
       response.additional_kwargs = {
         ...response.additional_kwargs,
         shadowdoc_input_messages: serializedInputs,
