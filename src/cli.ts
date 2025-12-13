@@ -162,6 +162,87 @@ function log(quiet: boolean, ...args: unknown[]) {
   }
 }
 
+function safeJsonStringify(value: unknown) {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    try {
+      return JSON.stringify(
+        value,
+        (_k, v) => {
+          if (typeof v === 'bigint') return v.toString();
+          return v;
+        },
+        2
+      );
+    } catch {
+      return String(value);
+    }
+  }
+}
+
+function pickRequestId(headers: unknown): string | undefined {
+  if (!headers) return undefined;
+  const h = headers as Record<string, unknown>;
+  const candidates = ['x-request-id', 'x-requestid', 'request-id', 'x-trace-id'];
+  for (const key of candidates) {
+    const v = h[key] as unknown;
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return undefined;
+}
+
+function extractLlmApiError(err: unknown) {
+  const e = err as any;
+
+  const status: number | undefined =
+    (typeof e?.status === 'number' ? e.status : undefined) ??
+    (typeof e?.statusCode === 'number' ? e.statusCode : undefined) ??
+    (typeof e?.response?.status === 'number' ? e.response.status : undefined);
+
+  const code: string | undefined =
+    (typeof e?.code === 'string' ? e.code : undefined) ??
+    (typeof e?.error?.code === 'string' ? e.error.code : undefined) ??
+    (typeof e?.response?.data?.error?.code === 'string' ? e.response.data.error.code : undefined);
+
+  const type: string | undefined =
+    (typeof e?.type === 'string' ? e.type : undefined) ??
+    (typeof e?.error?.type === 'string' ? e.error.type : undefined) ??
+    (typeof e?.response?.data?.error?.type === 'string' ? e.response.data.error.type : undefined);
+
+  const message: string =
+    (typeof e?.message === 'string' ? e.message : undefined) ??
+    (typeof e?.error?.message === 'string' ? e.error.message : undefined) ??
+    (typeof e?.response?.data?.error?.message === 'string' ? e.response.data.error.message : undefined) ??
+    String(err);
+
+  const headers: Record<string, unknown> | undefined =
+    (e?.headers && typeof e.headers === 'object' ? e.headers : undefined) ??
+    (e?.response?.headers && typeof e.response.headers === 'object' ? e.response.headers : undefined);
+
+  const requestId: string | undefined = pickRequestId(headers);
+
+  const responseBody: unknown =
+    e?.response?.data ??
+    e?.data ??
+    e?.body ??
+    e?.error;
+
+  const cause = e?.cause;
+
+  return {
+    name: typeof e?.name === 'string' ? e.name : undefined,
+    message,
+    status,
+    code,
+    type,
+    requestId,
+    responseBody,
+    cause,
+    stack: typeof e?.stack === 'string' ? e.stack : undefined,
+  };
+}
+
 async function outputSplitFiles(
   engine: ShadowDocEngine,
   instructions: SplitInstruction[],
@@ -442,15 +523,32 @@ async function main() {
     }
   } catch (error) {
     const err = error as Error;
-    console.error('❌ 处理失败:', err.message);
+    const details = extractLlmApiError(error);
+    console.error('❌ 处理失败:', details.message);
+    if (details.status != null || details.code || details.type || details.requestId || details.responseBody != null) {
+      console.error('🔴 [LLM API 错误信息]');
+      console.error('═'.repeat(60));
+      if (details.status != null) console.error('HTTP Status:', details.status);
+      if (details.code) console.error('Code:', details.code);
+      if (details.type) console.error('Type:', details.type);
+      if (details.requestId) console.error('RequestId:', details.requestId);
+      if (details.responseBody != null) {
+        console.error('Response:');
+        console.error(safeJsonStringify(details.responseBody));
+      }
+      console.error('═'.repeat(60));
+    }
     if (logMode) {
       console.error('\n🔴 [错误详情]');
       console.error('═'.repeat(60));
-      console.error(err.stack || err);
-      if ('cause' in err && err.cause) {
-        console.error('\n原因:', err.cause);
+      console.error(details.stack || err);
+      if (details.cause) {
+        console.error('\n原因:', details.cause);
       }
       console.error('═'.repeat(60));
+    }
+    if (fileLogger) {
+      await fileLogger('ERROR', details);
     }
     process.exit(1);
   }
